@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -19,7 +21,7 @@ from rich.console import Console
 from rich.table import Table
 
 from .analyzer import ModuleAnalyzer
-from .diff_parser import get_changed_files, get_changed_functions
+from .diff_parser import get_changed_files, get_changed_functions, has_tracked_diff
 from .generator import GeneratorConfig, PytestStubGenerator
 
 console = Console()
@@ -75,6 +77,54 @@ def _compute_test_path(source_path: Path, project_root: Path | None = None) -> P
         return source_path.parent / f"test_{source_path.stem}.py"
 
 
+def _preflight_output_paths(
+    discovered: list[Path], selected: list[Path], output: Path | None,
+) -> dict[Path, Path]:
+    """Reject ambiguous destinations before any output file is written."""
+    destinations = {
+        source: output / f"test_{source.stem}.py" if output else _compute_test_path(source)
+        for source in discovered
+    }
+    groups: dict[Path, list[Path]] = {}
+    for source, destination in destinations.items():
+        key = Path(os.path.abspath(destination))
+        groups.setdefault(key, []).append(source)
+    selected_set = set(selected)
+    collisions = [
+        (destinations[sources[0]], sources)
+        for sources in groups.values()
+        if len(sources) > 1 and selected_set.intersection(sources)
+    ]
+    if collisions:
+        details = "; ".join(
+            f"{destination.as_posix()} <- {', '.join(source.as_posix() for source in sources)}"
+            for destination, sources in collisions
+        )
+        raise click.ClickException(
+            f"Ambiguous test output paths: {details}. No files written. "
+            "Run each source separately with distinct --output directories."
+        )
+    return destinations
+
+
+def _git_root(target: Path) -> Path | None:
+    """Return the Git root for a directory or individual source file."""
+    work_dir = target if target.is_dir() else target.parent
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=work_dir,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    root = result.stdout.rstrip("\r\n")
+    return Path(root) if root else None
+
+
 def _filter_by_diff(
     files: list[Path],
     target: Path,
@@ -82,10 +132,16 @@ def _filter_by_diff(
     """Filter source files to only those changed in git diff."""
     changed_files = get_changed_files(target)
     if not changed_files:
-        return files
-    # Normalize paths for comparison
-    changed_stems = {f.stem for f in changed_files if f.suffix == ".py"}
-    return [f for f in files if f.stem in changed_stems]
+        return [] if has_tracked_diff(target) else files
+    # Git diff paths are relative to the repository root, even when the
+    # command is invoked from a nested directory or a single source file.
+    root = _git_root(target)
+    if root is None:
+        return []
+    changed_paths = {
+        Path(os.path.abspath(root / f)) for f in changed_files if f.suffix == ".py"
+    }
+    return [f for f in files if Path(os.path.abspath(f)) in changed_paths]
 
 
 def _filter_module_by_diff(
@@ -93,12 +149,18 @@ def _filter_module_by_diff(
     target: Path,
 ):
     """Remove functions/classes from module info that weren't changed in git diff."""
-    changed = get_changed_functions(target)
-    if not changed:
-        return module  # nothing filtered
+    changed = get_changed_functions(target, qualified=True)
+    if not changed and not has_tracked_diff(target):
+        return module  # preserve the existing clean/non-Git fallback
 
-    # Build set of changed names for this module's file
-    changed_names = {name for path, name in changed}
+    # A changed name in a different module is not evidence that this
+    # module's same-named function changed. Compare full Git-relative paths.
+    root = _git_root(target)
+    module_path = Path(os.path.abspath(module.path))
+    changed_names = {
+        name for path, name in changed
+        if root is not None and Path(os.path.abspath(root / path)) == module_path
+    }
 
     # Filter functions
     module.functions = [f for f in module.functions if f.name in changed_names]
@@ -110,10 +172,8 @@ def _filter_module_by_diff(
             filtered_classes.append(cls)
         else:
             # Keep class if any of its methods were changed
-            method_names = {m.name for m in cls.methods}
-            if method_names & changed_names:
-                # Only keep changed methods
-                cls.methods = [m for m in cls.methods if m.name in changed_names]
+            cls.methods = [m for m in cls.methods if f"{cls.name}.{m.name}" in changed_names]
+            if cls.methods:
                 filtered_classes.append(cls)
     module.classes = filtered_classes
 
@@ -174,12 +234,17 @@ def generate(
         console.print("[yellow]No Python source files found.[/yellow]")
         return
 
+    discovered = files
     # If --diff, filter to only changed files
     if diff:
         files = _filter_by_diff(files, target)
         if not files:
             console.print("[yellow]No changed Python files found in git diff.[/yellow]")
             return
+
+    # Include unchanged discovered sources so --diff cannot overwrite
+    # a shared destination belonging to an unselected same-named module.
+    destinations = _preflight_output_paths(discovered, files, output)
 
     analyzer = ModuleAnalyzer(include_private=include_private, include_dunder=include_dunder)
     config = GeneratorConfig(
@@ -219,8 +284,7 @@ def generate(
             console.print(f"\n[bold]# {src_file.name} → {test_count} tests[/bold]\n")
             console.print(test_code)
         else:
-            # Determine output path
-            out_path = output / f"test_{src_file.stem}.py" if output else _compute_test_path(src_file)
+            out_path = destinations[src_file]
 
             if out_path.exists() and not overwrite:
                 console.print(f"[yellow]Skipping {out_path} (exists, use --overwrite)[/yellow]")
