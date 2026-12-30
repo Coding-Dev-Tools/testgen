@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -75,6 +77,24 @@ def _compute_test_path(source_path: Path, project_root: Path | None = None) -> P
         return source_path.parent / f"test_{source_path.stem}.py"
 
 
+def _git_root(target: Path) -> Path | None:
+    """Return the Git root for a directory or individual source file."""
+    work_dir = target if target.is_dir() else target.parent
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=work_dir,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    root = result.stdout.rstrip("\r\n")
+    return Path(root) if root else None
+
+
 def _filter_by_diff(
     files: list[Path],
     target: Path,
@@ -83,9 +103,15 @@ def _filter_by_diff(
     changed_files = get_changed_files(target)
     if not changed_files:
         return files
-    # Normalize paths for comparison
-    changed_stems = {f.stem for f in changed_files if f.suffix == ".py"}
-    return [f for f in files if f.stem in changed_stems]
+    # Git diff paths are relative to the repository root, even when the
+    # command is invoked from a nested directory or a single source file.
+    root = _git_root(target)
+    if root is None:
+        return []
+    changed_paths = {
+        Path(os.path.abspath(root / f)) for f in changed_files if f.suffix == ".py"
+    }
+    return [f for f in files if Path(os.path.abspath(f)) in changed_paths]
 
 
 def _filter_module_by_diff(
@@ -93,12 +119,18 @@ def _filter_module_by_diff(
     target: Path,
 ):
     """Remove functions/classes from module info that weren't changed in git diff."""
-    changed = get_changed_functions(target)
-    if not changed:
-        return module  # nothing filtered
+    changed = get_changed_functions(target, qualified=True)
+    if not changed and not get_changed_files(target):
+        return module  # preserve the existing clean/non-Git fallback
 
-    # Build set of changed names for this module's file
-    changed_names = {name for path, name in changed}
+    # A changed name in a different module is not evidence that this
+    # module's same-named function changed. Compare full Git-relative paths.
+    root = _git_root(target)
+    module_path = Path(os.path.abspath(module.path))
+    changed_names = {
+        name for path, name in changed
+        if root is not None and Path(os.path.abspath(root / path)) == module_path
+    }
 
     # Filter functions
     module.functions = [f for f in module.functions if f.name in changed_names]
@@ -110,10 +142,8 @@ def _filter_module_by_diff(
             filtered_classes.append(cls)
         else:
             # Keep class if any of its methods were changed
-            method_names = {m.name for m in cls.methods}
-            if method_names & changed_names:
-                # Only keep changed methods
-                cls.methods = [m for m in cls.methods if m.name in changed_names]
+            cls.methods = [m for m in cls.methods if f"{cls.name}.{m.name}" in changed_names]
+            if cls.methods:
                 filtered_classes.append(cls)
     module.classes = filtered_classes
 

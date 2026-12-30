@@ -103,3 +103,39 @@ class TestCLICoverageGaps:
     def test_coverage_gaps_empty_project(self, runner, tmp_path):
         result = runner.invoke(cli, ["coverage-gaps", str(tmp_path)])
         assert "No Python source files" in result.output
+
+
+def test_filter_by_diff_distinguishes_same_stem(tmp_path):
+    import subprocess
+
+    from testgen.cli import _filter_by_diff
+
+    first = tmp_path / "src" / "pkg_a" / "util.py"
+    second = tmp_path / "src" / "pkg_b" / "util.py"
+    for path in (first, second):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("def value():\n    return 1\n", encoding="utf-8")
+
+    def git(*args):
+        subprocess.run(
+            ["git", "-C", str(tmp_path), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    git("init", "-q")
+    git("add", ".")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "-qm", "Fixture")
+    first.write_text("def value():\n    return 2\n", encoding="utf-8")
+
+    assert _filter_by_diff([first, second], tmp_path) == [first]
+    assert _filter_by_diff([first, second], tmp_path / "src") == [first]
+    assert _filter_by_diff([second], second) == []
+    assert _filter_by_diff([first], first) == [first]
+    lexical = first.parent / ".." / "pkg_a" / "util.py"
+    assert _filter_by_diff([lexical, second], tmp_path) == [lexical]
+
+    git("restore", "--", "src/pkg_a/util.py")
+    assert _filter_by_diff([first, second], tmp_path) == [first, second]
