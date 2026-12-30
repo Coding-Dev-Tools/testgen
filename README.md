@@ -55,6 +55,13 @@ Options:
   --dry-run                    Print generated tests without writing
 ```
 
+When multiple discovered source files would map to the same test destination,
+generation stops before writing any files, even with `--overwrite`. Run each
+source separately with a distinct `--output` directory. A dry run reports the
+same collision. In diff mode, an actual tracked diff with no selected Python
+source does not fall back to generating all tests; the clean/non-Git fallback
+still applies.
+
 ### `testgen scan`
 
 Scan and display testable units found in Python files.

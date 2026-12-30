@@ -221,6 +221,11 @@ def get_changed_functions(target: Path, *, qualified: bool = False) -> set[tuple
     return changed
 
 
+def has_tracked_diff(target: Path) -> bool:
+    """Distinguish an actual tracked diff from the clean/non-Git fallback."""
+    return bool(_run_git_diff_head(target).strip())
+
+
 def get_changed_files(target: Path) -> set[Path]:
     """Get a set of file paths that have changes."""
     diff_text = _run_git_diff_head(target)
